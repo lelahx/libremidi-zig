@@ -9,6 +9,45 @@
 #include <cstring>
 #include <limits>
 
+template <typename Variant>
+void set_id_from_variant(const Variant& var, libremidi_identifier* out)
+{
+  if (!out)
+    return;
+
+  out->value_type = LIBREMIDI_ID_NONE;
+  out->value.string = nullptr;
+
+  std::visit([&](auto&& v) {
+    using T = std::decay_t<decltype(v)>;
+    if constexpr (std::is_same_v<T, libremidi_uuid>)
+    {
+      out->value_type = LIBREMIDI_ID_UUID;
+      std::memcpy(out->value.uuid.bytes, v.bytes, 16);
+    }
+    else if constexpr (std::is_same_v<T, std::string>)
+    {
+      out->value_type = LIBREMIDI_ID_STRING;
+      out->value.string = v.c_str(); // safe: string outlives this assignment
+    }
+    else if constexpr (std::is_same_v<T, const char*>)
+    {
+      out->value_type = LIBREMIDI_ID_STRING;
+      out->value.string = v; // just assign the pointer
+    }
+    else if constexpr (std::is_same_v<T, uint64_t>)
+    {
+      out->value_type = LIBREMIDI_ID_UINT64;
+      out->value.u64 = v;
+    }
+    else
+    {
+      out->value_type = LIBREMIDI_ID_NONE;
+      out->value.string = nullptr;
+    }
+  }, var);
+}
+
 struct libremidi_midi_observer_handle
 {
   libremidi::observer self;
@@ -36,6 +75,45 @@ static void assign_error_callback(const auto& src, auto& dst)
     };
   }
 }
+
+static int
+get_port_information(const libremidi::port_information* port, libremidi_port_information* info)
+{
+  if (!port || !info)
+    return -EINVAL;
+
+  std::memset(info, 0, sizeof(*info));
+
+  info->client_handle = static_cast<libremidi_client_handle>(static_cast<int64_t>(port->client));
+  info->port_handle = static_cast<libremidi_port_handle>(static_cast<int64_t>(port->port));
+
+  set_id_from_variant(port->container, &info->container_identifier);
+  set_id_from_variant(port->device, &info->device_identifier);
+
+  info->manufacturer = port->manufacturer.c_str();
+  info->device_name = port->device_name.c_str();
+  info->port_name = port->port_name.c_str();
+  info->display_name = port->display_name.c_str();
+
+  static const std::unordered_map<libremidi::port_information::port_type, libremidi_port_type>
+      port_type_map
+      = {{libremidi::port_information::software, PORT_SOFTWARE},
+         {libremidi::port_information::loopback, PORT_LOOPBACK},
+         {libremidi::port_information::hardware, PORT_HARDWARE},
+         {libremidi::port_information::usb, PORT_USB},
+         {libremidi::port_information::bluetooth, PORT_BLUETOOTH},
+         {libremidi::port_information::pci, PORT_PCI},
+         {libremidi::port_information::network, PORT_NETWORK}};
+
+  auto it = port_type_map.find(port->type);
+  if (it != port_type_map.end())
+    info->type = it->second;
+  else
+    info->type = PORT_UNKNOWN;
+
+  return 0;
+}
+
 }
 
 extern "C" {
@@ -123,6 +201,13 @@ int libremidi_midi_in_port_name(const libremidi_midi_in_port* port, const char**
   return 0;
 }
 
+int libremidi_midi_in_port_information(
+    const libremidi_midi_in_port* port, libremidi_port_information* info)
+{
+  auto p = reinterpret_cast<const libremidi::port_information*>(port);
+  return libremidi::get_port_information(p, info);
+}
+
 int libremidi_midi_out_port_clone(
     const libremidi_midi_out_port* port, libremidi_midi_out_port** dst)
 {
@@ -150,6 +235,13 @@ int libremidi_midi_out_port_name(
   *name = p.port_name.data();
   *len = p.port_name.size();
   return 0;
+}
+
+int libremidi_midi_out_port_information(
+    const libremidi_midi_out_port* port, libremidi_port_information* info)
+{
+  auto p = reinterpret_cast<const libremidi::port_information*>(port);
+  return libremidi::get_port_information(p, info);
 }
 
 int libremidi_midi_observer_new(
@@ -280,7 +372,8 @@ int libremidi_midi_in_new(
         conf.on_message = [cb = c->on_midi1_message](const libremidi::message& msg) {
           cb.callback(cb.context, msg.timestamp, msg.bytes.data(), msg.size());
         };
-      else if (c->version == libremidi_midi_configuration::MIDI1_RAW && c->on_midi1_raw_data.callback)
+      else if (
+          c->version == libremidi_midi_configuration::MIDI1_RAW && c->on_midi1_raw_data.callback)
       {
         conf.on_raw_data = [cb = c->on_midi1_raw_data](std::span<const uint8_t> msg, int64_t ts) {
           cb.callback(cb.context, ts, msg.data(), msg.size());
@@ -323,7 +416,8 @@ int libremidi_midi_in_new(
         conf.on_message = [cb = c->on_midi2_message](const libremidi::ump& msg) {
           cb.callback(cb.context, msg.timestamp, msg.data, msg.size());
         };
-      else if (c->version == libremidi_midi_configuration::MIDI2_RAW && c->on_midi2_raw_data.callback)
+      else if (
+          c->version == libremidi_midi_configuration::MIDI2_RAW && c->on_midi2_raw_data.callback)
       {
         conf.on_raw_data = [cb = c->on_midi2_raw_data](std::span<const uint32_t> msg, int64_t ts) {
           cb.callback(cb.context, ts, msg.data(), msg.size());
@@ -470,7 +564,8 @@ int libremidi_midi_out_send_message(
   return res != stdx::error{} ? -EIO : 0;
 }
 
-int libremidi_midi_out_send_ump(libremidi_midi_out_handle* out, const libremidi_midi2_symbol* msg, size_t sz)
+int libremidi_midi_out_send_ump(
+    libremidi_midi_out_handle* out, const libremidi_midi2_symbol* msg, size_t sz)
 {
   if (!out || !msg || sz > std::numeric_limits<int32_t>::max())
     return -EINVAL;
